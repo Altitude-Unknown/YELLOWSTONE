@@ -73,7 +73,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
-          pyinstaller --noconfirm --windowed --hidden-import serial.tools.list_ports --name "$APP_NAME" "$SCRIPT_NAME"
+          pyinstaller --noconfirm --windowed --hidden-import serial.tools.list_ports --icon assets/icons/app_icon.icns --add-data "assets/icons/app_icon.png:assets/icons" --name "$APP_NAME" "$SCRIPT_NAME"
 
           SIGNING_IDENTITY="${APPLE_DETECTED_SIGNING_IDENTITY:-$APPLE_DEVELOPER_ID_APPLICATION}"
 
@@ -123,7 +123,7 @@ jobs:
       - name: Build Windows executable
         working-directory: ${{ env.WORKING_DIRECTORY }}
         run: |
-          pyinstaller --noconfirm --onefile --windowed --hidden-import serial.tools.list_ports --name "$env:APP_NAME" "$env:SCRIPT_NAME"
+          pyinstaller --noconfirm --onefile --windowed --hidden-import serial.tools.list_ports --icon assets/icons/app_icon.ico --add-data "assets/icons/app_icon.png;assets/icons" --name "$env:APP_NAME" "$env:SCRIPT_NAME"
           Compress-Archive -Path "dist/$env:APP_NAME.exe" -DestinationPath "$env:WINDOWS_ZIP_NAME" -Force
 
       - name: Upload Windows artifact

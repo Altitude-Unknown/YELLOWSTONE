@@ -263,9 +263,19 @@ class SerialReader(threading.Thread):
 
 
 class GroundStationApp(tk.Tk):
+    def _install_app_icon(self):
+        # Window and taskbar icon; the packaged app's file icon is set at build time.
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        try:
+            self._app_icon = tk.PhotoImage(file=str(base / "assets" / "icons" / "app_icon.png"))
+            self.iconphoto(True, self._app_icon)
+        except Exception:
+            pass  # an icon is nice to have; never stop the app over it
+
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
+        self._install_app_icon()
         self.geometry("1280x760")
         self.minsize(980, 620)
 
