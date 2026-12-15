@@ -100,8 +100,8 @@ include both metric and US-standard conversions.
 
 - Initialize SD logging.
 - Initialize I2C GNSS.
-- Initialize the MS5x-compatible pressure sensor path and try I2C addresses
-  `0x76` then `0x77`.
+- Initialize the MS5611 pressure sensor at I2C `0x76`, then `0x77` (its own
+  driver in the sketch; see below).
 - Initialize RFM95 LoRa.
 - Read GNSS PVT data.
 - Transmit telemetry payload every `2000 ms`.
@@ -118,14 +118,27 @@ Possible serial messages:
 Airborne SD logging ready
 Airborne SD not found; logging disabled
 GPS not found
-MS5x pressure sensor ready at 0x76
-MS5x pressure sensor ready at 0x77
-MS5x pressure sensor not found at 0x76 or 0x77; pressure telemetry disabled
+MS5611 pressure sensor ready at 0x76
+MS5611 pressure sensor ready at 0x77
+Pressure sensor not found at 0x76 or 0x77; pressure telemetry disabled
 LoRa init failed
 LoRa ready: long-range mode
 SHERPA UART ready
 Command forwarded to SHERPA: CUTDOWN seq=12
 ```
+
+### Pressure Sensor: MS5611, Not MS5607
+
+The fitted pressure sensor is an MS5611-01BA03 (marking `561101BA03`), even
+though the PCB part attribute says MS5607 (MS560702BA03-50). The chips share a
+footprint and commands but scale pressure differently. Up to 2026-12-15 the
+airborne firmware used the MS5x library's default MS5607 math, so it reported
+**twice the real pressure** (about 1670 hPa on a bench at 837 hPa), and pressure
+altitude was wrong. The firmware now reads the sensor with its own driver
+(`readBarometer()`): datasheet formulas with second-order temperature
+compensation, and the PROM CRC checked at startup. `BARO_IS_MS5611` selects the
+chip. The ASCEND Board Test app fails any board whose pressure is not a real
+bench value, which catches a mismatch either way.
 
 ### Airborne Board-Test Commands
 

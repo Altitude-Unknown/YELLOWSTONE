@@ -2,7 +2,6 @@
 #include <SPI.h>
 #include <SD.h>
 #include <RH_RF95.h>
-#include <MS5x.h>
 #include <SparkFun_u-blox_GNSS_Arduino_Library.h>
 
 // ---------------- LoRa ----------------
@@ -25,7 +24,16 @@ RH_RF95 rf95(RFM95_CS, RFM95_INT);
 
 // ---------------- GPS ----------------
 SFE_UBLOX_GNSS gps;
-MS5x pressureSensor(&Wire);
+
+// ---------------- Pressure sensor ----------------
+// YELLOWSTONE boards carry an MS5611-01BA03 (marking 561101BA03), although
+// the PCB's part attribute says MS5607. The two chips share a footprint and
+// commands but scale pressure differently: MS5607 math on an MS5611 reads
+// double (about 1670 hPa on the bench). This driver uses the datasheet
+// formulas, second-order temperature compensation included, for the fitted
+// chip. Set this to false only on a board that really has an MS5607.
+const bool BARO_IS_MS5611 = true;
+uint16_t baroProm[8];
 
 // The portable u-blox navigation model is limited to 12 km. A balloon needs
 // an airborne model: AIRBORNE2g supports the expected HAB dynamics and a
@@ -151,6 +159,85 @@ float pressureAltitudeMeters(float pressurePa) {
   return 32000.0f;
 }
 
+bool baroCommand(uint8_t cmd) {
+  Wire.beginTransmission(pressureAddress);
+  Wire.write(cmd);
+  return Wire.endTransmission() == 0;
+}
+
+bool baroRead(uint8_t reg, uint8_t *buf, uint8_t len) {
+  if (!baroCommand(reg)) return false;
+  if (Wire.requestFrom(pressureAddress, len) != len) return false;
+  for (uint8_t i = 0; i < len; i++) buf[i] = Wire.read();
+  return true;
+}
+
+uint8_t baroCrc4() {
+  uint16_t remainder = 0;
+  for (uint8_t i = 0; i < 16; i++) {
+    uint16_t word = baroProm[i / 2];
+    if (i / 2 == 7) word &= 0xFF00;
+    remainder ^= (i & 1) ? (word & 0xFF) : (word >> 8);
+    for (uint8_t bit = 0; bit < 8; bit++) {
+      remainder = (remainder & 0x8000) ? (remainder << 1) ^ 0x3000 : remainder << 1;
+    }
+  }
+  return (remainder >> 12) & 0xF;
+}
+
+// Reset the sensor and read its factory calibration (PROM), checking the CRC.
+bool baroConnect() {
+  if (!baroCommand(0x1E)) return false;
+  delay(5);
+  for (uint8_t i = 0; i < 8; i++) {
+    uint8_t data[2];
+    if (!baroRead(0xA0 + 2 * i, data, 2)) return false;
+    baroProm[i] = (uint16_t(data[0]) << 8) | data[1];
+  }
+  for (uint8_t i = 1; i <= 6; i++) {
+    if (baroProm[i] == 0 || baroProm[i] == 0xFFFF) return false;
+  }
+  return baroCrc4() == (baroProm[7] & 0xF);
+}
+
+bool baroConversion(uint8_t cmd, uint32_t &result) {
+  if (!baroCommand(cmd)) return false;
+  delay(10);  // OSR 4096 takes up to 9.04 ms
+  uint8_t data[3];
+  if (!baroRead(0x00, data, 3)) return false;
+  result = (uint32_t(data[0]) << 16) | (uint32_t(data[1]) << 8) | data[2];
+  return result != 0 && result != 0xFFFFFF;
+}
+
+// One pressure (Pa) and temperature (C) reading; about 20 ms.
+bool readBarometer(float &pressurePa, float &temperatureC) {
+  uint32_t d1, d2;
+  if (!baroConversion(0x48, d1) || !baroConversion(0x58, d2)) return false;
+
+  const double dt = double(d2) - double(baroProm[5]) * 256.0;
+  double temp = 2000.0 + dt * baroProm[6] / 8388608.0;
+  double off = double(baroProm[2]) * (BARO_IS_MS5611 ? 65536.0 : 131072.0)
+             + dt * baroProm[4] / (BARO_IS_MS5611 ? 128.0 : 64.0);
+  double sens = double(baroProm[1]) * (BARO_IS_MS5611 ? 32768.0 : 65536.0)
+              + dt * baroProm[3] / (BARO_IS_MS5611 ? 256.0 : 128.0);
+  if (temp < 2000.0) {
+    const double delta = (temp - 2000.0) * (temp - 2000.0);
+    double off2 = delta * (BARO_IS_MS5611 ? 2.5 : 61.0 / 16.0);
+    double sens2 = delta * (BARO_IS_MS5611 ? 1.25 : 2.0);
+    if (temp < -1500.0) {
+      const double cold = (temp + 1500.0) * (temp + 1500.0);
+      off2 += cold * (BARO_IS_MS5611 ? 7.0 : 15.0);
+      sens2 += cold * (BARO_IS_MS5611 ? 5.5 : 8.0);
+    }
+    temp -= dt * dt / 2147483648.0;
+    off -= off2;
+    sens -= sens2;
+  }
+  pressurePa = float((double(d1) * sens / 2097152.0 - off) / 32768.0);
+  temperatureC = float(temp / 100.0);
+  return true;
+}
+
 void readPressureTelemetry(Payload &data) {
   data.pressurePa = 0;
   data.pressureAltM = 0;
@@ -159,11 +246,8 @@ void readPressureTelemetry(Payload &data) {
 
   if (!pressureReady) return;
 
-  pressureSensor.checkUpdates();
-  if (!pressureSensor.isReady()) return;
-
-  float pressurePa = pressureSensor.GetPres();
-  float temperatureC = pressureSensor.GetTemp();
+  float pressurePa, temperatureC;
+  if (!readBarometer(pressurePa, temperatureC)) return;
   if (pressurePa < 800.0f || pressurePa > 120000.0f) return;
 
   float altitudeM = pressureAltitudeMeters(pressurePa);
@@ -186,17 +270,12 @@ void readPressureTelemetry(Payload &data) {
 }
 
 bool tryPressureSensorAddress(uint8_t addr) {
-  pressureSensor.setI2Caddr(addr);
-  int status = pressureSensor.connect();
-  if (status == 0) {
-    pressureAddress = addr;
-    return true;
-  }
+  pressureAddress = addr;
+  if (baroConnect()) return true;
 
   Serial.print("No barometer at 0x");
-  Serial.print(addr, HEX);
-  Serial.print(" connect code = ");
-  Serial.println(status);
+  Serial.println(addr, HEX);
+  pressureAddress = 0;
   return false;
 }
 
@@ -327,11 +406,12 @@ void configureGps() {
 void initPressureSensor() {
   pressureReady = tryPressureSensorAddress(0x76) || tryPressureSensorAddress(0x77);
   if (!pressureReady) {
-    Serial.println("MS5x pressure sensor not found at 0x76 or 0x77; pressure telemetry disabled");
+    Serial.println("Pressure sensor not found at 0x76 or 0x77; pressure telemetry disabled");
     return;
   }
 
-  Serial.print("MS5x pressure sensor ready at 0x");
+  Serial.print(BARO_IS_MS5611 ? "MS5611" : "MS5607");
+  Serial.print(" pressure sensor ready at 0x");
   Serial.println(pressureAddress, HEX);
 }
 
@@ -555,18 +635,7 @@ void runSelfTest() {
   float pressurePa = 0.0f;
   float temperatureC = 0.0f;
   bool pressureRead = false;
-  if (pressureReady) {
-    uint32_t start = millis();
-    while (millis() - start < 1000) {
-      pressureSensor.checkUpdates();
-      if (pressureSensor.isReady()) {
-        pressurePa = pressureSensor.GetPres();
-        temperatureC = pressureSensor.GetTemp();
-        pressureRead = true;
-        break;
-      }
-    }
-  }
+  if (pressureReady) pressureRead = readBarometer(pressurePa, temperatureC);
 
   const char *sd = sdSelfTest();
   bool lora = loraReady && loraChipAnswers();
