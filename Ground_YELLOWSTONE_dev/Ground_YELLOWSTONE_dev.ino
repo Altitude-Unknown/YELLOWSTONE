@@ -17,6 +17,11 @@ const uint8_t FLAG_PRESSURE_VALID = 0x02;
 const uint16_t COMMAND_MAGIC = 0x5943; // "YC"
 const uint8_t COMMAND_VERSION = 1;
 const uint8_t COMMAND_TYPE_CUTDOWN = 1;
+// A harmless link test (board test app): airborne counts it and never
+// forwards it to SHERPA.
+const uint8_t COMMAND_TYPE_PING = 2;
+const uint8_t PING_REPEAT_COUNT = 4;
+const char FIRMWARE_ID[] = "ground-2026.12.15";
 const uint16_t ACK_MAGIC = 0x5941; // "YA"
 const uint8_t ACK_VERSION = 1;
 const uint8_t ACK_TYPE_ICARUS_CUTDOWN = 1;
@@ -198,13 +203,7 @@ bool validAckPacket(const AckPacket &packet) {
       packet.checksum == ackChecksum(packet);
 }
 
-void sendCutdownCommand() {
-  // Ground sends the cutdown command over LoRa only. Airborne YELLOWSTONE
-  // forwards accepted commands to SHERPA over its PB22/PB23 Serial5 UART.
-  CommandPacket command;
-  command.magic = COMMAND_MAGIC;
-  command.version = COMMAND_VERSION;
-  command.command = COMMAND_TYPE_CUTDOWN;
+uint32_t nextCommandSequence() {
   uint32_t uptimeSequence = millis();
   if (uptimeSequence > commandSequence) {
     commandSequence = uptimeSequence;
@@ -212,12 +211,24 @@ void sendCutdownCommand() {
     commandSequence++;
   }
   if (commandSequence == 0) commandSequence = 1;
-  command.sequence = commandSequence;
+  return commandSequence;
+}
+
+// Sends one command packet `repeats` times with the same sequence number and
+// prints STATUS,<label>,<sequence>,sent,<n>,timeouts,<n>.
+void sendCommand(uint8_t type, uint8_t repeats, const char *label) {
+  // Ground sends commands over LoRa only. Airborne YELLOWSTONE forwards
+  // accepted cutdown commands to SHERPA over its PB22/PB23 Serial5 UART.
+  CommandPacket command;
+  command.magic = COMMAND_MAGIC;
+  command.version = COMMAND_VERSION;
+  command.command = type;
+  command.sequence = nextCommandSequence();
   command.checksum = commandChecksum(command);
 
   uint8_t sentCount = 0;
   uint8_t timeoutCount = 0;
-  for (uint8_t i = 0; i < COMMAND_REPEAT_COUNT; i++) {
+  for (uint8_t i = 0; i < repeats; i++) {
     if (!rf95.send(reinterpret_cast<uint8_t *>(&command), sizeof(command))) {
       timeoutCount++;
       rf95.setModeRx();
@@ -234,7 +245,9 @@ void sendCutdownCommand() {
     delay(COMMAND_REPEAT_DELAY_MS);
   }
 
-  Serial.print("STATUS,CUTDOWN_SENT,");
+  Serial.print("STATUS,");
+  Serial.print(label);
+  Serial.print(",");
   Serial.print(command.sequence);
   Serial.print(",sent,");
   Serial.print(sentCount);
@@ -242,9 +255,33 @@ void sendCutdownCommand() {
   Serial.println(timeoutCount);
 }
 
+void sendCutdownCommand() {
+  sendCommand(COMMAND_TYPE_CUTDOWN, COMMAND_REPEAT_COUNT, "CUTDOWN_SENT");
+}
+
 void processSerialCommand(const char *line) {
   if (strcmp(line, "CMD,CUTDOWN") == 0) {
     sendCutdownCommand();
+    return;
+  }
+
+  if (strcmp(line, "CMD,PING") == 0) {
+    sendCommand(COMMAND_TYPE_PING, PING_REPEAT_COUNT, "PING_SENT");
+    return;
+  }
+
+  if (strcmp(line, "INFO") == 0) {
+    Serial.print("INFO role=ground fw=");
+    Serial.print(FIRMWARE_ID);
+#ifdef CRYSTALLESS
+    Serial.print(" clock=crystalless");
+#else
+    Serial.print(" clock=crystal");
+#endif
+    Serial.print(" packets=");
+    Serial.print(packetCount);
+    Serial.print(" bad=");
+    Serial.println(badPacketCount);
     return;
   }
 

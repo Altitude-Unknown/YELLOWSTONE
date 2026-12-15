@@ -40,6 +40,10 @@ const uint8_t FLAG_PRESSURE_VALID = 0x02;
 const uint16_t COMMAND_MAGIC = 0x5943; // "YC"
 const uint8_t COMMAND_VERSION = 1;
 const uint8_t COMMAND_TYPE_CUTDOWN = 1;
+// A harmless link test from the ground (board test app): counted, never
+// forwarded to SHERPA. Older airborne firmware ignores it.
+const uint8_t COMMAND_TYPE_PING = 2;
+const char FIRMWARE_ID[] = "airborne-2026.12.15";
 const uint16_t ACK_MAGIC = 0x5941; // "YA"
 const uint8_t ACK_VERSION = 1;
 const uint8_t ACK_TYPE_ICARUS_CUTDOWN = 1;
@@ -105,6 +109,14 @@ bool pressureReady = false;
 uint8_t pressureAddress = 0;
 float lastPressureAltitudeM = 0.0f;
 uint32_t lastPressureSampleMs = 0;
+bool gpsReady = false;
+bool loraReady = false;
+uint32_t pingCount = 0;
+uint32_t lastPingSequence = 0;
+int16_t lastPingRssi = 0;
+uint32_t cutdownCount = 0;
+char usbLine[40];
+uint8_t usbLineLen = 0;
 
 void print2Digits(Print &out, uint8_t value) {
   if (value < 10) out.print("0");
@@ -462,11 +474,184 @@ void pollGroundCommand() {
   CommandPacket command;
   memcpy(&command, buf, sizeof(command));
   if (!validCommandPacket(command)) return;
+  if (command.command == COMMAND_TYPE_PING) {
+    pingCount++;
+    lastPingSequence = command.sequence;
+    lastPingRssi = rf95.lastRssi();
+    Serial.print("STATUS,PING_RX,");
+    Serial.print(command.sequence);
+    Serial.print(",rssi,");
+    Serial.println(lastPingRssi);
+    return;
+  }
   if (command.command != COMMAND_TYPE_CUTDOWN) return;
   if (command.sequence == lastCutdownSequence) return;
 
   lastCutdownSequence = command.sequence;
+  cutdownCount++;
   forwardCutdownToSherpa(command.sequence);
+}
+
+// ---------------- USB board-test commands ----------------
+// One line per command, one reply line each (used by the ASCEND Board Test
+// app). These never transmit a cutdown.
+//   INFO      -> INFO role=airborne fw=... clock=crystal|crystalless board_test
+//   STATUS    -> counters and the state of each part
+//   GPS       -> live fix type and satellites
+//   SELFTEST  -> re-checks GPS, pressure sensor, LoRa chip and SD write/read
+//   SEND      -> transmit a telemetry packet now
+
+const char *clockSource() {
+#ifdef CRYSTALLESS
+  return "crystalless";
+#else
+  return "crystal";
+#endif
+}
+
+bool loraChipAnswers() {
+  return rf95.spiRead(0x42) == 0x12;  // RFM95 (SX1276) version register
+}
+
+const char *sdSelfTest() {
+  SD.end();
+  initAirborneLog();
+  if (!sdReady) return "NOCARD";
+
+  char testFile[] = "BTEST.TXT";
+  SD.remove(testFile);
+  File f = SD.open(testFile, FILE_WRITE);
+  if (!f) return "WRITE";
+  char token[16];
+  snprintf(token, sizeof(token), "YS%lu", static_cast<unsigned long>(millis()));
+  f.print(token);
+  f.close();
+
+  f = SD.open(testFile, FILE_READ);
+  if (!f) return "READ";
+  char back[16] = {0};
+  f.read(back, sizeof(back) - 1);
+  f.close();
+  SD.remove(testFile);
+  return strcmp(back, token) == 0 ? "OK" : "READ";
+}
+
+void printGpsState(Print &out) {
+  out.print(" gps=");
+  out.print(gpsReady ? "OK" : "NONE");
+  out.print(" fix=");
+  out.print(gpsReady ? gps.getFixType() : 0);
+  out.print(" sats=");
+  out.print(gpsReady ? gps.getSIV() : 0);
+}
+
+void runSelfTest() {
+  if (!gpsReady && gps.begin()) {
+    configureGps();
+    gpsReady = true;
+  }
+  if (!pressureReady) initPressureSensor();
+
+  float pressurePa = 0.0f;
+  float temperatureC = 0.0f;
+  bool pressureRead = false;
+  if (pressureReady) {
+    uint32_t start = millis();
+    while (millis() - start < 1000) {
+      pressureSensor.checkUpdates();
+      if (pressureSensor.isReady()) {
+        pressurePa = pressureSensor.GetPres();
+        temperatureC = pressureSensor.GetTemp();
+        pressureRead = true;
+        break;
+      }
+    }
+  }
+
+  const char *sd = sdSelfTest();
+  bool lora = loraReady && loraChipAnswers();
+
+  Serial.print("SELFTEST");
+  printGpsState(Serial);
+  Serial.print(" baro=");
+  Serial.print(!pressureReady ? "NONE" : (pressureRead ? "OK" : "NOREAD"));
+  Serial.print(" addr=0x");
+  Serial.print(pressureAddress, HEX);
+  Serial.print(" pa=");
+  Serial.print(static_cast<long>(lroundf(pressurePa)));
+  Serial.print(" tc=");
+  Serial.print(static_cast<long>(lroundf(temperatureC * 100.0f)));
+  Serial.print(" lora=");
+  Serial.print(lora ? "OK" : "FAIL");
+  Serial.print(" sd=");
+  Serial.print(sd);
+  Serial.print(" clock=");
+  Serial.println(clockSource());
+}
+
+void processUsbCommand(const char *line) {
+  if (strcmp(line, "INFO") == 0) {
+    Serial.print("INFO role=airborne fw=");
+    Serial.print(FIRMWARE_ID);
+    Serial.print(" clock=");
+    Serial.print(clockSource());
+    Serial.println(" board_test");
+  } else if (strcmp(line, "STATUS") == 0) {
+    Serial.print("STATUS tx=");
+    Serial.print(txPacketCount);
+    Serial.print(" pings=");
+    Serial.print(pingCount);
+    Serial.print(" lastping=");
+    Serial.print(lastPingSequence);
+    Serial.print(" pingrssi=");
+    Serial.print(lastPingRssi);
+    Serial.print(" cutdowns=");
+    Serial.print(cutdownCount);
+    Serial.print(" gps=");
+    Serial.print(gpsReady ? "OK" : "NONE");
+    Serial.print(" baro=");
+    Serial.print(pressureReady ? "OK" : "NONE");
+    Serial.print(" lora=");
+    Serial.print(loraReady ? "OK" : "FAIL");
+    Serial.print(" sd=");
+    Serial.print(sdReady ? "OK" : "NONE");
+    Serial.print(" running=");
+    Serial.println((gpsReady && loraReady) ? "1" : "0");
+  } else if (strcmp(line, "GPS") == 0) {
+    Serial.print("GPS");
+    printGpsState(Serial);
+    Serial.println();
+  } else if (strcmp(line, "SELFTEST") == 0) {
+    runSelfTest();
+  } else if (strcmp(line, "SEND") == 0) {
+    if (gpsReady && loraReady) {
+      lastSend = millis() - TELEMETRY_INTERVAL_MS;
+      Serial.println("SEND,OK");
+    } else {
+      Serial.println("SEND,NOT_RUNNING");
+    }
+  } else {
+    Serial.print("STATUS,UNKNOWN_COMMAND,");
+    Serial.println(line);
+  }
+}
+
+void readUsbCommands() {
+  while (Serial.available()) {
+    char ch = static_cast<char>(Serial.read());
+    if (ch == '\r') continue;
+    if (ch == '\n') {
+      usbLine[usbLineLen] = '\0';
+      if (usbLineLen > 0) processUsbCommand(usbLine);
+      usbLineLen = 0;
+      continue;
+    }
+    if (usbLineLen < sizeof(usbLine) - 1) {
+      usbLine[usbLineLen++] = ch;
+    } else {
+      usbLineLen = 0;
+    }
+  }
 }
 
 void recoverGpsIfNeeded(bool freshGps, uint8_t gpsSecond) {
@@ -500,14 +685,15 @@ void setup() {
   digitalWrite(RFM95_CS, HIGH);
   initAirborneLog();
 
-  // GPS
+  // GPS. Without it the board does not transmit telemetry, but it keeps
+  // answering USB commands so the fault can be diagnosed.
   Wire.begin();
-  if (!gps.begin()) {
+  gpsReady = gps.begin();
+  if (gpsReady) {
+    configureGps();
+  } else {
     Serial.println("GPS not found");
-    while (1);
   }
-
-  configureGps();
   initPressureSensor();
 
   // LoRa reset
@@ -520,9 +706,10 @@ void setup() {
   delay(10);
 
   // LoRa init
-  if (!rf95.init()) {
+  loraReady = rf95.init();
+  if (!loraReady) {
     Serial.println("LoRa init failed");
-    while (1);
+    return;
   }
 
   configureLoRaLongRange();
@@ -533,6 +720,11 @@ void setup() {
 
 // ---------------- Loop ----------------
 void loop() {
+  readUsbCommands();
+  // Without GPS or LoRa, stay quiet on the radio (as before) but keep
+  // answering USB commands.
+  if (!gpsReady || !loraReady) return;
+
   pollSherpaUart();
   serviceIcarusAckTx();
   pollGroundCommand();

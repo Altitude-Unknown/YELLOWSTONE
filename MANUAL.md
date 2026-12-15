@@ -127,6 +127,48 @@ SHERPA UART ready
 Command forwarded to SHERPA: CUTDOWN seq=12
 ```
 
+### Airborne Board-Test Commands
+
+The airborne firmware answers these USB serial commands, one reply line each
+(used by the ASCEND Board Test app in the RC-Airplane repository):
+
+```text
+INFO      -> INFO role=airborne fw=airborne-2026.12.15 clock=crystal board_test
+STATUS    -> STATUS tx=<packets sent> pings=<pings heard> lastping=<seq> pingrssi=<dBm> cutdowns=<n> gps=OK baro=OK lora=OK sd=OK running=1
+GPS       -> GPS gps=OK fix=<0-5> sats=<n>
+SELFTEST  -> SELFTEST gps=OK fix=.. sats=.. baro=OK addr=0x76 pa=<Pa> tc=<centi-C> lora=OK sd=OK|NOCARD|WRITE|READ clock=crystal|crystalless
+SEND      -> SEND,OK (transmits a telemetry packet now)
+```
+
+`SELFTEST` writes `BTEST.TXT` to the SD card, reads it back and deletes it.
+`clock=crystalless` means the firmware was built with `-DCRYSTALLESS`.
+
+Without a GPS or a working LoRa radio, the board still doesn't transmit
+telemetry (as before), but it now keeps answering these commands instead of
+hanging silently.
+
+Ground sends `PING` commands (command type 2) for the board test's radio
+check. Airborne counts them and prints `STATUS,PING_RX,<seq>,rssi,<dBm>`. It
+never forwards a ping to SHERPA.
+
+### Building Airborne for the Altitude Bootloader
+
+The Altitude Unknown YELLOWSTONE board definition uses the `feather_m0_express`
+variant, which has no `Serial5` (the SHERPA UART), so the airborne firmware is
+built as a Feather M0, with the YELLOWSTONE USB IDs:
+
+```bash
+arduino-cli compile --clean --fqbn adafruit:samd:adafruit_feather_m0 \
+  --build-property build.vid=0x1209 --build-property build.pid=0xA5C2 \
+  --build-property 'build.usb_product="Altitude YELLOWSTONE M0"' \
+  --build-property 'build.usb_manufacturer="Altitude Unknown"' \
+  Airborne_YELLOWSTONE_dev
+```
+
+For a crystalless build, add the board's full `build.extra_flags` plus
+`-DCRYSTALLESS`. Always pass `--clean`, or the cached core keeps the previous
+clock and USB settings.
+
 ### Airborne to SHERPA UART
 
 Connect Airborne YELLOWSTONE `Serial5` to the SHERPA UART connector. On the
@@ -357,8 +399,15 @@ The ground board responds with:
 STATUS,CUTDOWN_SENT,<sequence>
 ```
 
-The ground board repeats the LoRa command packet three times for better receive
-odds, using the same sequence number each time.
+The ground board repeats the LoRa command packet for better receive odds,
+using the same sequence number each time.
+
+For the board test, ground also answers:
+
+```text
+INFO      -> INFO role=ground fw=ground-2026.12.15 clock=crystal packets=<n> bad=<n>
+CMD,PING  -> STATUS,PING_SENT,<sequence>,sent,<n>,timeouts,<n>   (4 harmless PING packets)
+```
 
 ### Pressure Telemetry Verification
 
