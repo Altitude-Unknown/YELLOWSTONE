@@ -55,9 +55,9 @@ Both airborne and ground firmware use:
 
 ```text
 Frequency: 915.0 MHz
-Modem config: RH_RF95::Bw125Cr48Sf4096
+Modem: LoRa 500 kHz, SF12, CR 4/8, CRC on (FCC Part 15.247 DTS; see MANUAL.md)
 Preamble length: 12
-Airborne TX power: 23 dBm
+TX power: 20 dBm (100 mW)
 ```
 
 LoRa can pass `rf95.init()` even if receive still fails. If the receiver initializes but sees no packets while a known-good ground board receives normally, check:
