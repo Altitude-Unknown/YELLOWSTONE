@@ -18,3 +18,6 @@ yellowstone_live_site/data.json
 
 # Logs
 *.log
+
+# Ground Station flight logs (written beside the script when run from source)
+flight_logs/

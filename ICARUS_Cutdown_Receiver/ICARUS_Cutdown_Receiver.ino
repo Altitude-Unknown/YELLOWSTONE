@@ -1,77 +1,60 @@
+#include <atomic>
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include "yellowstone_protocol.h"
+#include "yellowstone_pairing.h"
 
 // ICARUS receives ESP-NOW cutdown commands from SHERPA and fires the cutdown
 // MOSFET outputs for a bounded burn window.
+//
+// It only acts on commands tagged with its own pairing key (shared with its
+// SHERPA; see yellowstone_pairing.h), so another team's SHERPA can't fire it.
+//
+// USB commands: INFO, STATUS, PAIR, SETPAIR,<id>,<32 hex>
 
 #define CUTDOWN_MAIN_PIN 10
 #define CUTDOWN_BACKUP_PIN 11
 #define LED_PIN 22
 #define TEST_PIN 23
 
-const uint32_t ICARUS_MAGIC = 0x49535543UL; // "ICUS"
-const uint8_t ICARUS_VERSION = 1;
-const uint8_t ICARUS_COMMAND_CUTDOWN = 1;
-const uint8_t ICARUS_MESSAGE_ACK = 2;
+const char FIRMWARE_ID[] = "icarus-2026.12.20";
 const uint8_t ESPNOW_CHANNEL = 1;
 const uint32_t CUTDOWN_BURN_MS = 8000;
 const uint8_t ACK_REPEAT_COUNT = 5;
 const uint16_t ACK_REPEAT_DELAY_MS = 60;
+// A repeat of an already accepted sequence means SHERPA missed the ack:
+// answer again, but at most this often.
+const uint16_t REACK_MIN_INTERVAL_MS = 500;
 
 const uint8_t broadcastPeer[ESP_NOW_ETH_ALEN] = {
   0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 };
 
-struct IcarusCommandPacket {
-  uint32_t magic;
-  uint8_t version;
-  uint8_t command;
-  uint32_t sequence;
-  uint16_t checksum;
-} __attribute__((packed));
+// ESP-NOW delivers packets in the Wi-Fi task. The callback only copies them
+// into this queue; loop() does all the work, so no state is shared between
+// tasks.
+struct ReceivedPacket {
+  uint8_t data[32];
+  uint8_t len;
+  uint8_t mac[6];
+};
+QueueHandle_t rxQueue = nullptr;
+std::atomic<uint32_t> rxPacketCount{0};
+std::atomic<uint32_t> droppedPacketCount{0};
 
-struct IcarusAckPacket {
-  uint32_t magic;
-  uint8_t version;
-  uint8_t message;
-  uint32_t sequence;
-  uint32_t acceptedCount;
-  uint16_t checksum;
-} __attribute__((packed));
-
-volatile bool pendingCutdown = false;
-volatile bool pendingAck = false;
-volatile uint32_t pendingSequence = 0;
-volatile uint32_t pendingAckSequence = 0;
 uint32_t lastAcceptedSequence = 0;
+uint32_t lastReackMs = 0;
 uint32_t cutdownStartedMs = 0;
 uint32_t lastHeartbeatMs = 0;
-uint32_t rxPacketCount = 0;
 uint32_t acceptedPacketCount = 0;
 uint32_t duplicatePacketCount = 0;
 uint32_t rejectedPacketCount = 0;
+uint32_t foreignPacketCount = 0;
 bool cutdownActive = false;
-
-uint16_t packetChecksum(const IcarusCommandPacket &packet) {
-  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&packet);
-  uint16_t checksum = 0x5A5A;
-  for (size_t i = 0; i < sizeof(IcarusCommandPacket) - sizeof(packet.checksum); i++) {
-    checksum = static_cast<uint16_t>((checksum << 3) | (checksum >> 13));
-    checksum ^= bytes[i];
-  }
-  return checksum;
-}
-
-uint16_t ackChecksum(const IcarusAckPacket &packet) {
-  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&packet);
-  uint16_t checksum = 0x3C3C;
-  for (size_t i = 0; i < sizeof(IcarusAckPacket) - sizeof(packet.checksum); i++) {
-    checksum = static_cast<uint16_t>((checksum << 4) | (checksum >> 12));
-    checksum ^= bytes[i];
-  }
-  return checksum;
-}
+bool espNowReady = false;
+char usbLine[72];
+uint8_t usbLineLen = 0;
 
 void setLed(bool on) {
   digitalWrite(LED_PIN, on ? HIGH : LOW);
@@ -80,14 +63,6 @@ void setLed(bool on) {
 void setCutdownOutputs(bool on) {
   digitalWrite(CUTDOWN_MAIN_PIN, on ? HIGH : LOW);
   digitalWrite(CUTDOWN_BACKUP_PIN, on ? HIGH : LOW);
-}
-
-bool validPacket(const IcarusCommandPacket &packet) {
-  return packet.magic == ICARUS_MAGIC &&
-      packet.version == ICARUS_VERSION &&
-      packet.command == ICARUS_COMMAND_CUTDOWN &&
-      packet.sequence != 0 &&
-      packet.checksum == packetChecksum(packet);
 }
 
 void printMac(const uint8_t *mac) {
@@ -100,36 +75,15 @@ void printMac(const uint8_t *mac) {
 
 void onEspNowReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   rxPacketCount++;
-
-  if (len != sizeof(IcarusCommandPacket)) {
-    rejectedPacketCount++;
+  if (len <= 0 || len > static_cast<int>(sizeof(ReceivedPacket::data))) {
+    droppedPacketCount++;
     return;
   }
-
-  IcarusCommandPacket packet;
-  memcpy(&packet, data, sizeof(packet));
-  if (!validPacket(packet)) {
-    rejectedPacketCount++;
-    return;
-  }
-
-  if (packet.sequence == lastAcceptedSequence || packet.sequence == pendingSequence) {
-    duplicatePacketCount++;
-    return;
-  }
-
-  lastAcceptedSequence = packet.sequence;
-  pendingSequence = packet.sequence;
-  pendingAckSequence = packet.sequence;
-  pendingCutdown = true;
-  pendingAck = true;
-  acceptedPacketCount++;
-
-  Serial.print("ICARUS,CUTDOWN_RX,seq,");
-  Serial.print(packet.sequence);
-  Serial.print(",from,");
-  printMac(info->src_addr);
-  Serial.println();
+  ReceivedPacket packet;
+  memcpy(packet.data, data, len);
+  packet.len = static_cast<uint8_t>(len);
+  memcpy(packet.mac, info->src_addr, sizeof(packet.mac));
+  if (xQueueSend(rxQueue, &packet, 0) != pdTRUE) droppedPacketCount++;
 }
 
 bool initEspNow() {
@@ -163,18 +117,20 @@ bool initEspNow() {
 }
 
 void sendAckToSherpa(uint32_t sequence) {
-  IcarusAckPacket packet;
-  packet.magic = ICARUS_MAGIC;
-  packet.version = ICARUS_VERSION;
-  packet.message = ICARUS_MESSAGE_ACK;
+  YsIcarusAck packet;
+  packet.magic = YS_ICARUS_MAGIC;
+  packet.version = YS_ICARUS_VERSION;
+  packet.message = YS_ICARUS_MESSAGE_ACK;
+  packet.flightId = ysPairing.flightId;
   packet.sequence = sequence;
   packet.acceptedCount = acceptedPacketCount;
-  packet.checksum = ackChecksum(packet);
+  packet.tag = ysTag(ysPairing.key, &packet, sizeof(packet));
 
   for (uint8_t i = 0; i < ACK_REPEAT_COUNT; i++) {
     esp_now_send(broadcastPeer, reinterpret_cast<uint8_t *>(&packet), sizeof(packet));
     delay(ACK_REPEAT_DELAY_MS);
   }
+  lastReackMs = millis();
 
   Serial.print("ICARUS,ACK_SENT,seq,");
   Serial.print(sequence);
@@ -200,6 +156,51 @@ void startCutdown(uint32_t sequence) {
   Serial.println(CUTDOWN_BURN_MS);
 }
 
+void handlePacket(const ReceivedPacket &rx) {
+  if (rx.len != sizeof(YsIcarusCommand)) {
+    rejectedPacketCount++;
+    return;
+  }
+  YsIcarusCommand packet;
+  memcpy(&packet, rx.data, sizeof(packet));
+  if (packet.magic != YS_ICARUS_MAGIC || packet.version != YS_ICARUS_VERSION ||
+      packet.command != YS_ICARUS_COMMAND_CUTDOWN || packet.sequence == 0) {
+    rejectedPacketCount++;
+    return;
+  }
+  if (packet.flightId != ysPairing.flightId ||
+      packet.tag != ysTag(ysPairing.key, &packet, sizeof(packet))) {
+    // Another team's SHERPA, or a SHERPA with a different pairing: never fire.
+    foreignPacketCount++;
+    Serial.print("ICARUS,REJECTED_FOREIGN,flight,");
+    Serial.print(packet.flightId);
+    Serial.print(",from,");
+    printMac(rx.mac);
+    Serial.println();
+    return;
+  }
+
+  if (packet.sequence == lastAcceptedSequence) {
+    duplicatePacketCount++;
+    // SHERPA is still sending this sequence, so it hasn't heard our ack.
+    if (millis() - lastReackMs >= REACK_MIN_INTERVAL_MS) sendAckToSherpa(packet.sequence);
+    return;
+  }
+
+  lastAcceptedSequence = packet.sequence;
+  acceptedPacketCount++;
+  Serial.print("ICARUS,CUTDOWN_RX,seq,");
+  Serial.print(packet.sequence);
+  Serial.print(",from,");
+  printMac(rx.mac);
+  Serial.println();
+
+  // Acknowledge first (it means "accepted"), then fire: if the burn current
+  // browns the board out, SHERPA has still heard that the command arrived.
+  sendAckToSherpa(packet.sequence);
+  startCutdown(packet.sequence);
+}
+
 void updateCutdownWindow() {
   if (!cutdownActive) return;
   if (millis() - cutdownStartedMs < CUTDOWN_BURN_MS) return;
@@ -212,28 +213,78 @@ void updateCutdownWindow() {
   Serial.println(lastAcceptedSequence);
 }
 
-void printHeartbeat() {
-  uint32_t now = millis();
-  if (now - lastHeartbeatMs < 2000) return;
-  lastHeartbeatMs = now;
-
-  Serial.print("ICARUS,HEARTBEAT,ms,");
-  Serial.print(now);
+void printStatus(const char *prefix) {
+  Serial.print(prefix);
+  Serial.print(millis());
   Serial.print(",active,");
   Serial.print(cutdownActive ? 1 : 0);
   Serial.print(",last_sequence,");
   Serial.print(lastAcceptedSequence);
   Serial.print(",rx,");
-  Serial.print(rxPacketCount);
+  Serial.print(rxPacketCount.load());
   Serial.print(",accepted,");
   Serial.print(acceptedPacketCount);
   Serial.print(",duplicates,");
   Serial.print(duplicatePacketCount);
   Serial.print(",rejected,");
-  Serial.println(rejectedPacketCount);
+  Serial.print(rejectedPacketCount);
+  Serial.print(",foreign,");
+  Serial.print(foreignPacketCount);
+  Serial.print(",dropped,");
+  Serial.print(droppedPacketCount.load());
+  Serial.print(",flight,");
+  Serial.println(ysPairing.flightId);
+}
+
+void printHeartbeat() {
+  uint32_t now = millis();
+  if (now - lastHeartbeatMs < 2000) return;
+  lastHeartbeatMs = now;
+  printStatus("ICARUS,HEARTBEAT,ms,");
+}
+
+void processUsbLine(const char *line) {
+  if (ysHandlePairCommand(line)) return;
+  if (strcmp(line, "INFO") == 0) {
+    Serial.print("INFO role=icarus fw=");
+    Serial.print(FIRMWARE_ID);
+    Serial.print(" espnow=");
+    Serial.print(espNowReady ? "OK" : "FAIL");
+    Serial.print(" ");
+    ysPrintPairing(Serial);
+    Serial.println();
+    return;
+  }
+  if (strcmp(line, "STATUS") == 0) {
+    printStatus("ICARUS,STATUS,ms,");
+    return;
+  }
+  Serial.print("ICARUS,IGNORED_USB,");
+  Serial.println(line);
+}
+
+void readUsb() {
+  while (Serial.available()) {
+    char ch = static_cast<char>(Serial.read());
+    if (ch == '\r') continue;
+    if (ch == '\n') {
+      usbLine[usbLineLen] = '\0';
+      if (usbLineLen > 0) processUsbLine(usbLine);
+      usbLineLen = 0;
+      continue;
+    }
+    if (usbLineLen < sizeof(usbLine) - 1) {
+      usbLine[usbLineLen++] = ch;
+    } else {
+      usbLineLen = 0;
+    }
+  }
 }
 
 void setup() {
+  // Outputs low before they become outputs, so they never glitch on at boot.
+  digitalWrite(CUTDOWN_MAIN_PIN, LOW);
+  digitalWrite(CUTDOWN_BACKUP_PIN, LOW);
   pinMode(CUTDOWN_MAIN_PIN, OUTPUT);
   pinMode(CUTDOWN_BACKUP_PIN, OUTPUT);
   pinMode(LED_PIN, OUTPUT);
@@ -244,29 +295,28 @@ void setup() {
   Serial.begin(115200);
   delay(1500);
   Serial.println("ICARUS,BOOT");
+  ysLoadPairing();
+  if (!ysIsPaired()) {
+    Serial.println("ICARUS,WARNING,NOT_PAIRED: any unpaired SHERPA can fire this cutdown");
+  }
 
-  if (!initEspNow()) {
+  rxQueue = xQueueCreate(8, sizeof(ReceivedPacket));
+  espNowReady = rxQueue && initEspNow();
+  if (!espNowReady) {
     Serial.println("ICARUS,FAULT,ESPNOW_NOT_READY");
   }
+
+  // If loop() ever stalls (for example mid-burn), the 5 s task watchdog
+  // restarts the chip, and a restart drives the burn outputs low.
+  enableLoopWDT();
 }
 
 void loop() {
-  if (pendingAck) {
-    noInterrupts();
-    uint32_t sequence = pendingAckSequence;
-    pendingAck = false;
-    interrupts();
-    sendAckToSherpa(sequence);
+  ReceivedPacket rx;
+  while (rxQueue && xQueueReceive(rxQueue, &rx, 0) == pdTRUE) {
+    handlePacket(rx);
   }
-
-  if (pendingCutdown) {
-    noInterrupts();
-    uint32_t sequence = pendingSequence;
-    pendingCutdown = false;
-    interrupts();
-    startCutdown(sequence);
-  }
-
   updateCutdownWindow();
+  readUsb();
   printHeartbeat();
 }

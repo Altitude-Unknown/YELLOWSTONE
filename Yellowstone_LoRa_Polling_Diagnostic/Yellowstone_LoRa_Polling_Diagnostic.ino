@@ -86,7 +86,10 @@ void resetLoRa() {
 
 void configureLoRaLongRange() {
   rf95.setFrequency(RF95_FREQ);
-  rf95.setModemConfig(RH_RF95::Bw125Cr48Sf4096);
+  // Same modem as the flight firmware since 2026-12-20 (yellowstone_protocol.h):
+  // 500 kHz, SF12, CR 4/8, CRC on (FCC Part 15.247 DTS).
+  static const RH_RF95::ModemConfig modem = {0x98, 0xC4, 0x04};
+  rf95.setModemRegisters(&modem);
   rf95.setPreambleLength(12);
 }
 
